@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ko" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b0f17" />
+  <title>STOCK INSIGHT AI</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span>STOCK INSIGHT AI</span>
+    </div>
+    <span id="conn-badge" class="badge badge-warn">API 미연결</span>
+  </header>
+
+  <main id="app-content" class="container">
+    <!-- Dashboard -->
+    <section id="view-dashboard" class="view active">
+      <div class="card">
+        <h2 class="section-title">시스템 상태 요약</h2>
+        <div id="health-grid" class="grid-2"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">시장 지수 현황</h2>
+        <div id="markets-list" class="empty-state">백엔드 API 연결 후 한국·미국 시장 정보를 표시합니다.</div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">AI 분석 후보 (상승 확률 상위)</h2>
+        <div id="dashboard-candidates" class="empty-state">수집된 예측 데이터가 없습니다.</div>
+      </div>
+    </section>
+
+    <!-- Screener -->
+    <section id="view-screener" class="view">
+      <div class="card">
+        <h2 class="section-title">전체 종목 스캐너</h2>
+        <div class="filters">
+          <select id="filter-market">
+            <option value="">전체 시장</option>
+            <option value="KR">대한민국 (KR)</option>
+            <option value="US">미국 (US)</option>
+          </select>
+          <select id="filter-sort">
+            <option value="prob_up_desc">상승 확률 순</option>
+            <option value="prob_down_desc">하락 확률 순</option>
+          </select>
+          <button id="btn-run-screener" class="btn-primary">조회</button>
+        </div>
+        <div id="screener-list" class="empty-state">조건을 선택하고 조회를 눌러주세요.</div>
+      </div>
+    </section>
+
+    <!-- Detail -->
+    <section id="view-detail" class="view">
+      <div class="card">
+        <div class="search-row">
+          <input id="detail-symbol" type="text" placeholder="티커 또는 종목코드 (예: 005930, AAPL)" />
+          <button id="btn-load-symbol" class="btn-primary">불러오기</button>
+        </div>
+        <div id="detail-header" class="empty-state">종목을 조회하면 일봉·시간봉 차트와 지표를 표시합니다.</div>
+        <div class="tab-inline">
+          <button class="chip active" data-chart="daily">일봉</button>
+          <button class="chip" data-chart="hourly">시간봉</button>
+        </div>
+        <div id="price-chart" class="chart-box"></div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">AI 5거래일 예측 확률</h2>
+        <div id="detail-prediction" class="empty-state">예측 데이터 없음</div>
+      </div>
+      <div class="card">
+        <div class="row-between">
+          <h2 class="section-title">AI 분석 보고서</h2>
+          <button id="btn-gen-report" class="btn-secondary">보고서 생성</button>
+        </div>
+        <div id="detail-report" class="empty-state">저장된 보고서가 없습니다.</div>
+      </div>
+    </section>
+
+    <!-- Performance -->
+    <section id="view-performance" class="view">
+      <div class="card">
+        <h2 class="section-title">모델 성능 검증 (Walk-Forward)</h2>
+        <div id="perf-list" class="empty-state">등록된 모델 검증 결과가 없습니다.</div>
+      </div>
+      <div class="card">
+        <h2 class="section-title">과거 예측 결과 비교</h2>
+        <div id="history-list" class="empty-state">평가된 과거 예측 이력이 없습니다.</div>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section id="view-settings" class="view">
+      <div class="card">
+        <h2 class="section-title">백엔드 API 연결 설정</h2>
+        <p class="muted">API 키(KIS/OpenAI)는 보안상 프론트엔드에 저장하지 않습니다. 백엔드 서버의 <code>.env</code>에서만 관리합니다.</p>
+        <div class="form-group">
+          <label for="api-base-url">FastAPI 서버 주소</label>
+          <input id="api-base-url" type="url" placeholder="https://your-api-server.example.com" />
+        </div>
+        <button id="btn-save-settings" class="btn-primary">저장 및 연결 확인</button>
+        <div id="settings-status" class="status-msg"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-target="dashboard">대시보드</button>
+    <button class="nav-btn" data-target="screener">스캐너</button>
+    <button class="nav-btn" data-target="detail">종목상세</button>
+    <button class="nav-btn" data-target="performance">성능</button>
+    <button class="nav-btn" data-target="settings">설정</button>
+  </nav>
+
+  <script src="app.js"></script>
+</body>
+</html>
