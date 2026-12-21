@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Dict, Any
 from pydantic import ValidationError
 
@@ -21,21 +22,75 @@ SYSTEM_PROMPT = """
 
 
 def validate_report_json(raw_text: str) -> LLMReportSchema:
-    parsed = json.loads(raw_text)
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    parsed = json.loads(cleaned)
     return LLMReportSchema.model_validate(parsed)
 
 
 class LLMAdapter:
     def __init__(self):
         self.provider = settings.llm_provider
-        self.api_key = settings.llm_api_key
-        self.model = settings.llm_model
-        self.base_url = settings.llm_base_url.rstrip("/")
+        self.api_key = (settings.llm_api_key or "").strip()
+        self.model = (settings.llm_model or "").strip().removeprefix("models/")
+        self.base_url = (settings.llm_base_url or "").strip().rstrip("/")
         self.timeout = settings.llm_timeout_sec
 
     @property
     def is_configured(self) -> bool:
         return bool(self.api_key)
+
+    @property
+    def _use_native_gemini(self) -> bool:
+        return (
+            "generativelanguage.googleapis.com" in self.base_url
+            or self.model.startswith("gemini")
+            or self.api_key.startswith("AIza")
+        )
+
+    def _call_gemini_native(self, user_prompt: str) -> str:
+        model_name = self.model or "gemini-flash-latest"
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent"
+        )
+        resp = httpx.post(
+            url,
+            params={"key": self.api_key},
+            json={
+                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json",
+                },
+            },
+            timeout=float(self.timeout),
+        )
+        if not resp.is_success:
+            raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:300]}")
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+
+    def _call_openai_compat(self, user_prompt: str) -> str:
+        resp = httpx.post(
+            f"{self.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json={
+                "model": self.model,
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=float(self.timeout),
+        )
+        if not resp.is_success:
+            raise RuntimeError(f"OpenAI-compat HTTP {resp.status_code}: {resp.text[:300]}")
+        return resp.json()["choices"][0]["message"]["content"]
 
     def generate_report(self, structured_input: Dict[str, Any], max_retries: int = 2) -> LLMReportSchema:
         if not self.is_configured:
@@ -52,23 +107,11 @@ class LLMAdapter:
         last_err: Exception | None = None
         for _ in range(max_retries + 1):
             try:
-                resp = httpx.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
-                        "model": self.model,
-                        "temperature": 0.1,
-                        "response_format": {"type": "json_object"},
-                        "messages": [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                    },
-                    timeout=float(self.timeout),
-                )
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
+                if self._use_native_gemini:
+                    content = self._call_gemini_native(user_prompt)
+                else:
+                    content = self._call_openai_compat(user_prompt)
                 return validate_report_json(content)
-            except (ValidationError, json.JSONDecodeError, Exception) as exc:
+            except (ValidationError, json.JSONDecodeError, KeyError, IndexError, Exception) as exc:
                 last_err = exc
         raise RuntimeError(f"LLM report generation failed after retries: {last_err}")
