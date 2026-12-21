@@ -1,6 +1,8 @@
+import re
 from datetime import datetime, timezone
 from typing import Optional
 import numpy as np
+import pandas as pd
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -23,7 +25,7 @@ from data_provider import (
 from indicators import compute_indicators, row_to_clean_dict
 from ml_pipeline import DAILY_FEATURES, label_direction, build_models, _expand_proba, normalize_probs, evaluate_walk_forward
 
-app = FastAPI(title="STOCK INSIGHT AI API", version="1.1.0")
+app = FastAPI(title="STOCK INSIGHT AI API", version="1.2.0")
 
 origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 app.add_middleware(
@@ -78,13 +80,188 @@ def _upsert_markets(db: Session):
     db.commit()
 
 
+def _infer_symbol_meta(symbol: str) -> dict:
+    raw = symbol.strip().upper()
+    if raw.endswith(".KS"):
+        clean = raw[:-3]
+        return {
+            "market_code": "KR", "exchange": "KOSPI", "code": clean,
+            "ticker": clean, "name": clean, "currency": "KRW",
+            "yf_symbol": raw, "fallback_yf_symbol": None,
+        }
+    if raw.endswith(".KQ"):
+        clean = raw[:-3]
+        return {
+            "market_code": "KR", "exchange": "KOSDAQ", "code": clean,
+            "ticker": clean, "name": clean, "currency": "KRW",
+            "yf_symbol": raw, "fallback_yf_symbol": None,
+        }
+    if re.fullmatch(r"\d{6}", raw) or re.fullmatch(r"\d{4}[0-9A-Z]{2}", raw):
+        return {
+            "market_code": "KR", "exchange": "KOSPI", "code": raw,
+            "ticker": raw, "name": raw, "currency": "KRW",
+            "yf_symbol": f"{raw}.KS", "fallback_yf_symbol": f"{raw}.KQ",
+        }
+    return {
+        "market_code": "US", "exchange": "US", "code": raw,
+        "ticker": raw, "name": raw, "currency": "USD",
+        "yf_symbol": raw, "fallback_yf_symbol": None,
+    }
+
+
+def _load_index_df_from_db(db: Session, market_code: str) -> Optional[pd.DataFrame]:
+    idx_code = "KS11" if market_code == "KR" else "SPX"
+    rows = (
+        db.query(MarketIndex)
+        .filter(MarketIndex.index_code == idx_code)
+        .order_by(MarketIndex.trade_date.asc())
+        .all()
+    )
+    if not rows:
+        return None
+    return pd.DataFrame([{"trade_date": r.trade_date, "close": float(r.close)} for r in rows])
+
+
+def _sync_single_stock(db: Session, item: dict, index_df: Optional[pd.DataFrame] = None) -> tuple[Optional[StockInfo], dict]:
+    mcode = item["market_code"]
+    sym = item["ticker"]
+    yf_sym = item["yf_symbol"]
+    exchange = item["exchange"]
+
+    daily_df = fetch_daily_prices(sym, mcode, days=420, yf_symbol=yf_sym)
+    if daily_df.empty and item.get("fallback_yf_symbol"):
+        alt_sym = item["fallback_yf_symbol"]
+        daily_df = fetch_daily_prices(sym, mcode, days=420, yf_symbol=alt_sym)
+        if not daily_df.empty:
+            yf_sym = alt_sym
+            exchange = "KOSDAQ"
+
+    if daily_df.empty:
+        db.add(DataCollectionLog(
+            market_code=mcode, job_type="DAILY_PRICE", stock_code=sym,
+            status=CollectionStatus.NO_DATA, message="No daily data from FDR/yfinance", records_saved=0
+        ))
+        db.commit()
+        return None, {"ticker": sym, "status": "NO_DAILY_DATA", "daily_saved": 0, "hourly_saved": 0}
+
+    stock = db.query(StockInfo).filter(
+        StockInfo.market_code == mcode, StockInfo.code == item["code"]
+    ).first()
+    if not stock:
+        stock = StockInfo(
+            market_code=mcode, exchange=exchange, code=item["code"],
+            ticker=sym, name=item["name"], currency=item["currency"],
+            asset_type="COMMON", listing_status="LISTED", is_collection_enabled=True
+        )
+        db.add(stock)
+        db.commit()
+        db.refresh(stock)
+
+    daily_saved = 0
+    for _, row in daily_df.tail(260).iterrows():
+        exists = db.query(StockDailyPrice).filter(
+            StockDailyPrice.stock_id == stock.id, StockDailyPrice.trade_date == row["trade_date"]
+        ).first()
+        if not exists:
+            db.add(StockDailyPrice(
+                stock_id=stock.id, trade_date=row["trade_date"],
+                open=float(row["open"]), high=float(row["high"]),
+                low=float(row["low"]), close=float(row["close"]),
+                volume=int(row["volume"]), quality_status=CollectionStatus.SUCCESS
+            ))
+            daily_saved += 1
+    db.commit()
+
+    hourly_df = fetch_hourly_prices(yf_sym, mcode, period="20d")
+    hourly_saved = 0
+    if not hourly_df.empty:
+        for _, row in hourly_df.tail(120).iterrows():
+            bar_dt = row["bar_start_at"].to_pydatetime()
+            exists = db.query(StockHourlyPrice).filter(
+                StockHourlyPrice.stock_id == stock.id,
+                StockHourlyPrice.bar_start_at == bar_dt,
+                StockHourlyPrice.session_type == row["session_type"],
+            ).first()
+            if not exists:
+                db.add(StockHourlyPrice(
+                    stock_id=stock.id, bar_start_at=bar_dt,
+                    session_type=row["session_type"], is_complete=bool(row["is_complete"]),
+                    open=float(row["open"]), high=float(row["high"]),
+                    low=float(row["low"]), close=float(row["close"]),
+                    volume=int(row["volume"]), quality_status=CollectionStatus.SUCCESS
+                ))
+                hourly_saved += 1
+        db.commit()
+
+    if index_df is None:
+        index_df = _load_index_df_from_db(db, mcode)
+
+    feat_df = compute_indicators(daily_df, index_df, hourly_df if not hourly_df.empty else None)
+    for _, row in feat_df.tail(60).iterrows():
+        exists = db.query(StockIndicator).filter(
+            StockIndicator.stock_id == stock.id, StockIndicator.trade_date == row["trade_date"]
+        ).first()
+        if not exists:
+            db.add(StockIndicator(
+                stock_id=stock.id, trade_date=row["trade_date"], payload=row_to_clean_dict(row)
+            ))
+    db.commit()
+
+    pred_status = "SKIPPED_INSUFFICIENT_DATA"
+    work = feat_df.copy()
+    work["target"] = label_direction(
+        work["close"].astype(float),
+        horizon=settings.prediction_horizon_days,
+        up_threshold_pct=settings.prediction_up_threshold,
+        down_threshold_pct=settings.prediction_down_threshold,
+    )
+    train_df = work.dropna(subset=DAILY_FEATURES + ["target"]).reset_index(drop=True)
+    latest_row = work.dropna(subset=DAILY_FEATURES).tail(1)
+
+    if len(train_df) >= 130 and not latest_row.empty and len(train_df["target"].unique()) >= 2:
+        eval_res = evaluate_walk_forward(feat_df, DAILY_FEATURES, horizon=settings.prediction_horizon_days, train_window=90, test_window=20)
+        chosen_name = "xgboost" if "xgboost" in eval_res and eval_res["xgboost"].get("status") == "OK" else "random_forest"
+        metrics = eval_res.get(chosen_name, {})
+        mv_version = f"{mcode}_{chosen_name}_{sym}_v1"
+        mv = db.query(ModelVersion).filter(ModelVersion.version == mv_version).first()
+        if not mv:
+            mv = ModelVersion(
+                market_code=mcode, model_name=chosen_name, feature_set="DAILY_ONLY",
+                version=mv_version, metrics=metrics, is_active=True
+            )
+            db.add(mv)
+            db.commit()
+            db.refresh(mv)
+
+        model = build_models()[chosen_name]
+        model.fit(train_df[DAILY_FEATURES].astype(float), train_df["target"].astype(int).values)
+        proba = _expand_proba(model, latest_row[DAILY_FEATURES].astype(float))[0]
+        p_down, p_flat, p_up = normalize_probs(proba)
+
+        as_of_dt = datetime.now(timezone.utc)
+        db.add(StockPrediction(
+            stock_id=stock.id, market_code=mcode, model_version_id=mv.id,
+            as_of_at=as_of_dt, base_close=float(latest_row["close"].iloc[0]),
+            prob_up=p_up, prob_flat=p_flat, prob_down=p_down,
+            data_freshness="FRESH", status="ACTIVE"
+        ))
+        db.commit()
+        pred_status = f"PREDICTED({chosen_name}: up={p_up:.3f})"
+
+    db.add(DataCollectionLog(
+        market_code=mcode, job_type="FULL_SYNC", stock_code=sym,
+        status=CollectionStatus.SUCCESS,
+        message=f"daily={daily_saved}, hourly={hourly_saved}, pred={pred_status}",
+        records_saved=daily_saved + hourly_saved
+    ))
+    db.commit()
+    return stock, {
+        "ticker": sym, "daily_saved": daily_saved, "hourly_saved": hourly_saved, "prediction": pred_status
+    }
+
+
 @app.post("/api/system/sync")
 def sync_free_market_data(db: Session = Depends(get_db)):
-    """
-    Fetches real KR/US market indices, daily/hourly stock prices via
-    FinanceDataReader + yfinance (NO API key required), computes 17 technical
-    indicators, runs walk-forward evaluation, and stores predictions in PostgreSQL.
-    """
     if not HAS_FDR and not HAS_YF:
         raise HTTPException(
             status_code=503,
@@ -94,7 +271,6 @@ def sync_free_market_data(db: Session = Depends(get_db)):
     _upsert_markets(db)
     summary = {"indices_saved": 0, "stocks_synced": [], "errors": []}
 
-    # 1. Market indices
     index_dfs = {}
     for market_code, pairs in INDEX_SYMBOLS.items():
         for idx_code, yf_sym in pairs:
@@ -124,134 +300,14 @@ def sync_free_market_data(db: Session = Depends(get_db)):
             if idx_code in ("KS11", "SPX"):
                 index_dfs[market_code] = df[["trade_date", "close"]].copy()
 
-    # 2. Default watchlist stocks (daily + hourly + indicators + ML prediction)
     for item in DEFAULT_WATCHLIST:
-        mcode = item["market_code"]
         sym = item["ticker"]
         try:
-            stock = db.query(StockInfo).filter(
-                StockInfo.market_code == mcode, StockInfo.code == item["code"]
-            ).first()
-            if not stock:
-                stock = StockInfo(
-                    market_code=mcode, exchange=item["exchange"], code=item["code"],
-                    ticker=sym, name=item["name"], currency=item["currency"],
-                    asset_type="COMMON", listing_status="LISTED", is_collection_enabled=True
-                )
-                db.add(stock)
-                db.commit()
-                db.refresh(stock)
-
-            daily_df = fetch_daily_prices(sym, mcode, days=420, yf_symbol=item["yf_symbol"])
-            if daily_df.empty:
+            stock, info = _sync_single_stock(db, item, index_dfs.get(item["market_code"]))
+            if stock is None:
                 summary["errors"].append(f"{sym}: NO_DAILY_DATA")
-                db.add(DataCollectionLog(
-                    market_code=mcode, job_type="DAILY_PRICE", stock_code=sym,
-                    status=CollectionStatus.NO_DATA, message="No daily data from FDR/yfinance", records_saved=0
-                ))
-                db.commit()
-                continue
-
-            daily_saved = 0
-            for _, row in daily_df.tail(260).iterrows():
-                exists = db.query(StockDailyPrice).filter(
-                    StockDailyPrice.stock_id == stock.id, StockDailyPrice.trade_date == row["trade_date"]
-                ).first()
-                if not exists:
-                    db.add(StockDailyPrice(
-                        stock_id=stock.id, trade_date=row["trade_date"],
-                        open=float(row["open"]), high=float(row["high"]),
-                        low=float(row["low"]), close=float(row["close"]),
-                        volume=int(row["volume"]), quality_status=CollectionStatus.SUCCESS
-                    ))
-                    daily_saved += 1
-            db.commit()
-
-            hourly_df = fetch_hourly_prices(item["yf_symbol"], mcode, period="20d")
-            hourly_saved = 0
-            if not hourly_df.empty:
-                for _, row in hourly_df.tail(120).iterrows():
-                    bar_dt = row["bar_start_at"].to_pydatetime()
-                    exists = db.query(StockHourlyPrice).filter(
-                        StockHourlyPrice.stock_id == stock.id,
-                        StockHourlyPrice.bar_start_at == bar_dt,
-                        StockHourlyPrice.session_type == row["session_type"],
-                    ).first()
-                    if not exists:
-                        db.add(StockHourlyPrice(
-                            stock_id=stock.id, bar_start_at=bar_dt,
-                            session_type=row["session_type"], is_complete=bool(row["is_complete"]),
-                            open=float(row["open"]), high=float(row["high"]),
-                            low=float(row["low"]), close=float(row["close"]),
-                            volume=int(row["volume"]), quality_status=CollectionStatus.SUCCESS
-                        ))
-                        hourly_saved += 1
-                db.commit()
-
-            # Compute 17 indicators
-            feat_df = compute_indicators(daily_df, index_dfs.get(mcode), hourly_df if not hourly_df.empty else None)
-            for _, row in feat_df.tail(60).iterrows():
-                exists = db.query(StockIndicator).filter(
-                    StockIndicator.stock_id == stock.id, StockIndicator.trade_date == row["trade_date"]
-                ).first()
-                if not exists:
-                    db.add(StockIndicator(
-                        stock_id=stock.id, trade_date=row["trade_date"], payload=row_to_clean_dict(row)
-                    ))
-            db.commit()
-
-            # Train & predict (real ML model, walk-forward evaluated)
-            pred_status = "SKIPPED_INSUFFICIENT_DATA"
-            work = feat_df.copy()
-            work["target"] = label_direction(
-                work["close"].astype(float),
-                horizon=settings.prediction_horizon_days,
-                up_threshold_pct=settings.prediction_up_threshold,
-                down_threshold_pct=settings.prediction_down_threshold,
-            )
-            train_df = work.dropna(subset=DAILY_FEATURES + ["target"]).reset_index(drop=True)
-            latest_row = work.dropna(subset=DAILY_FEATURES).tail(1)
-
-            if len(train_df) >= 130 and not latest_row.empty and len(train_df["target"].unique()) >= 2:
-                eval_res = evaluate_walk_forward(feat_df, DAILY_FEATURES, horizon=settings.prediction_horizon_days, train_window=90, test_window=20)
-                chosen_name = "xgboost" if "xgboost" in eval_res and eval_res["xgboost"].get("status") == "OK" else "random_forest"
-                metrics = eval_res.get(chosen_name, {})
-                mv_version = f"{mcode}_{chosen_name}_{sym}_v1"
-                mv = db.query(ModelVersion).filter(ModelVersion.version == mv_version).first()
-                if not mv:
-                    mv = ModelVersion(
-                        market_code=mcode, model_name=chosen_name, feature_set="DAILY_ONLY",
-                        version=mv_version, metrics=metrics, is_active=True
-                    )
-                    db.add(mv)
-                    db.commit()
-                    db.refresh(mv)
-
-                model = build_models()[chosen_name]
-                model.fit(train_df[DAILY_FEATURES].astype(float), train_df["target"].astype(int).values)
-                proba = _expand_proba(model, latest_row[DAILY_FEATURES].astype(float))[0]
-                p_down, p_flat, p_up = normalize_probs(proba)
-
-                as_of_dt = datetime.now(timezone.utc)
-                db.add(StockPrediction(
-                    stock_id=stock.id, market_code=mcode, model_version_id=mv.id,
-                    as_of_at=as_of_dt, base_close=float(latest_row["close"].iloc[0]),
-                    prob_up=p_up, prob_flat=p_flat, prob_down=p_down,
-                    data_freshness="FRESH", status="ACTIVE"
-                ))
-                db.commit()
-                pred_status = f"PREDICTED({chosen_name}: up={p_up:.3f})"
-
-            db.add(DataCollectionLog(
-                market_code=mcode, job_type="FULL_SYNC", stock_code=sym,
-                status=CollectionStatus.SUCCESS,
-                message=f"daily={daily_saved}, hourly={hourly_saved}, pred={pred_status}",
-                records_saved=daily_saved + hourly_saved
-            ))
-            db.commit()
-            summary["stocks_synced"].append({
-                "ticker": sym, "daily_saved": daily_saved, "hourly_saved": hourly_saved, "prediction": pred_status
-            })
+            else:
+                summary["stocks_synced"].append(info)
         except Exception as exc:
             db.rollback()
             summary["errors"].append(f"{sym}: {type(exc).__name__}: {exc}")
@@ -312,20 +368,37 @@ def list_stocks(
     ]
 
 
-def _get_stock_or_404(db: Session, symbol: str) -> StockInfo:
+def _get_or_fetch_stock(db: Session, symbol: str) -> StockInfo:
+    norm = symbol.strip().upper()
+    clean = norm[:-3] if norm.endswith((".KS", ".KQ")) else norm
+
     s = (
         db.query(StockInfo)
-        .filter((StockInfo.ticker == symbol.upper()) | (StockInfo.code == symbol.upper()))
+        .filter((StockInfo.ticker == clean) | (StockInfo.code == clean))
         .first()
     )
-    if not s:
+    if s:
+        return s
+
+    if not HAS_FDR and not HAS_YF:
         raise HTTPException(status_code=404, detail=f"Stock '{symbol}' not found.")
-    return s
+
+    _upsert_markets(db)
+    meta = _infer_symbol_meta(symbol)
+    try:
+        stock, _ = _sync_single_stock(db, meta)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to fetch '{symbol}': {type(exc).__name__}: {exc}")
+
+    if not stock:
+        raise HTTPException(status_code=404, detail=f"Stock '{symbol}' not found in DB or FDR/yfinance.")
+    return stock
 
 
 @app.get("/api/stocks/{symbol}")
 def get_stock(symbol: str, db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     return {
         "ticker": s.ticker, "code": s.code, "name": s.name,
         "market_code": s.market_code, "exchange": s.exchange,
@@ -336,7 +409,7 @@ def get_stock(symbol: str, db: Session = Depends(get_db)):
 
 @app.get("/api/stocks/{symbol}/prices/daily")
 def get_daily_prices(symbol: str, limit: int = Query(120, ge=1, le=1000), db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     rows = (
         db.query(StockDailyPrice)
         .filter(StockDailyPrice.stock_id == s.id)
@@ -357,7 +430,7 @@ def get_daily_prices(symbol: str, limit: int = Query(120, ge=1, le=1000), db: Se
 
 @app.get("/api/stocks/{symbol}/prices/hourly")
 def get_hourly_prices(symbol: str, limit: int = Query(120, ge=1, le=1000), db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     rows = (
         db.query(StockHourlyPrice)
         .filter(StockHourlyPrice.stock_id == s.id)
@@ -379,7 +452,7 @@ def get_hourly_prices(symbol: str, limit: int = Query(120, ge=1, le=1000), db: S
 
 @app.get("/api/stocks/{symbol}/indicators")
 def get_indicators(symbol: str, limit: int = Query(60, ge=1, le=500), db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     rows = (
         db.query(StockIndicator)
         .filter(StockIndicator.stock_id == s.id)
@@ -392,7 +465,7 @@ def get_indicators(symbol: str, limit: int = Query(60, ge=1, le=500), db: Sessio
 
 @app.get("/api/stocks/{symbol}/prediction")
 def get_latest_prediction(symbol: str, db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     p = (
         db.query(StockPrediction)
         .filter(StockPrediction.stock_id == s.id)
@@ -412,7 +485,7 @@ def get_latest_prediction(symbol: str, db: Session = Depends(get_db)):
 
 @app.post("/api/stocks/{symbol}/prediction")
 def create_prediction(symbol: str, db: Session = Depends(get_db)):
-    _ = _get_stock_or_404(db, symbol)
+    _ = _get_or_fetch_stock(db, symbol)
     raise HTTPException(
         status_code=503,
         detail="Use POST /api/system/sync to collect real data and generate predictions.",
@@ -421,7 +494,7 @@ def create_prediction(symbol: str, db: Session = Depends(get_db)):
 
 @app.post("/api/stocks/{symbol}/report")
 def generate_ai_report(symbol: str, db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     if not llm_adapter.is_configured:
         raise HTTPException(status_code=503, detail="LLM_API_KEY is not configured on backend.")
     p = (
@@ -460,7 +533,7 @@ def generate_ai_report(symbol: str, db: Session = Depends(get_db)):
 
 @app.get("/api/stocks/{symbol}/reports")
 def list_reports(symbol: str, limit: int = Query(10, ge=1, le=50), db: Session = Depends(get_db)):
-    s = _get_stock_or_404(db, symbol)
+    s = _get_or_fetch_stock(db, symbol)
     rows = (
         db.query(AIReport)
         .filter(AIReport.stock_id == s.id)
